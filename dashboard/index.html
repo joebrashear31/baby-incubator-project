@@ -1,0 +1,176 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Incubator Dashboard</title>
+<style>
+  :root {
+    color-scheme: dark;
+    --bg: #10151d; --panel: #171f2a; --line: #303d4e; --fg: #eef3f9;
+    --muted: #a7b7c9; --air: #59dfbf; --far: #7dacff; --plate: #ffbc74;
+    --target: #d0b6ff; --warning: #f5d371; --cutoff: #ff8d9b;
+    --button: #233142; --power: #64e1c3; --power-text: #10241d; --stop: #b5273d;
+    font-family: system-ui, sans-serif;
+  }
+  :root[data-theme="light"] {
+    color-scheme: light;
+    --bg: #f4f6f9; --panel: #fff; --line: #d4dce7; --fg: #172436;
+    --muted: #506176; --air: #067763; --far: #285ab1; --plate: #9b4b0a;
+    --target: #713bc0; --warning: #856000; --cutoff: #b5273d;
+    --button: #fff; --power: #087361; --power-text: #fff; --stop: #a91e34;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--fg); }
+  main { max-width: 1100px; margin: 0 auto; padding: clamp(24px, 7vw, 72px) 28px 40px; }
+  header, .chart-head, .output-head, .actions, .connection, .control-bar {
+    display: flex; align-items: center; justify-content: space-between; gap: 12px;
+  }
+  header { flex-wrap: wrap; margin-bottom: 26px; }
+  h1, h2, p { margin: 0; }
+  h1 { font-size: clamp(29px, 5vw, 42px); letter-spacing: -.045em; }
+  h2 { font-size: 16px; }
+  .connection { flex-wrap: wrap; justify-content: flex-end; }
+  .mode, .status {
+    border: 1px solid var(--line); border-radius: 99px; padding: 7px 11px;
+    font-size: 13px; font-weight: 650; background: var(--bg);
+  }
+  .mode { color: var(--air); }
+  .readouts { display: grid; grid-template-columns: repeat(3, 1fr); gap: 14px; margin-bottom: 14px; }
+  .panel { background: var(--panel); border: 1px solid var(--line); border-radius: 16px; padding: 20px; min-width: 0; }
+  .sensor h2 { display: flex; align-items: center; gap: 8px; }
+  .sensor h2::before { content: ""; width: 8px; height: 8px; border-radius: 50%; background: var(--accent); flex: none; }
+  .muted, small { color: var(--muted); }
+  .reading { display: block; font-size: clamp(31px, 5vw, 62px); line-height: 1.12; font-weight: 670; margin: 13px 0 5px; letter-spacing: -.065em; white-space: nowrap; }
+  output { font-variant-numeric: tabular-nums; }
+  .unit { color: var(--muted); font-size: .55em; letter-spacing: 0; }
+  .workspace { display: grid; grid-template-columns: minmax(0, 1fr) 300px; gap: 12px; }
+  .side { display: grid; gap: 12px; align-content: start; }
+  .chart-head { flex-wrap: wrap; margin-bottom: 10px; }
+  .legend { display: flex; flex-wrap: wrap; gap: 7px 13px; color: var(--muted); font-size: 12px; }
+  .legend span::before { content: ""; display: inline-block; width: 10px; height: 3px; margin: 0 5px 3px 0; background: var(--accent); }
+  canvas { width: 100%; height: 314px; display: block; }
+  #voltageChart { height: 63px; margin-top: 8px; }
+  .chart-note { margin-top: 8px; color: var(--muted); font-size: 13px; }
+  .settings { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin-top: 14px; }
+  label { font-size: 13px; color: var(--muted); }
+  input, button { font: inherit; border-radius: 8px; }
+  input { width: 100%; margin-top: 4px; padding: 8px; border: 1px solid var(--line); background: var(--bg); color: var(--fg); }
+  button { color: var(--fg); border: 1px solid var(--line); background: var(--button); padding: 8px 12px; font-weight: 650; cursor: pointer; }
+  button:disabled, input:disabled { opacity: .5; cursor: default; }
+  :focus-visible { outline: 2px solid var(--far); outline-offset: 2px; }
+  .control-bar { align-items: flex-start; flex-wrap: wrap; }
+  .control-state { padding-block: 5px; }
+  .actions { flex: 0 1 352px; }
+  .actions button { flex: 1; padding: 12px 16px; font-size: 17px; }
+  #power { background: var(--power); color: var(--power-text); border-color: var(--power); }
+  #estop { color: #fff; background: var(--stop); border-color: var(--stop); }
+  #reset { margin-top: 8px; }
+  .hint { display: block; margin-top: 9px; font-size: 12px; line-height: 1.5; }
+  .pwm-value { font-size: 23px; font-weight: 650; }
+  meter { width: 100%; height: 17px; margin-top: 8px; accent-color: var(--air); }
+  .voltage { font-size: 25px; font-weight: 650; margin-top: 9px; }
+  .status-line { margin-top: 9px; font-size: 13px; color: var(--muted); }
+  .status.fault { color: var(--cutoff); }
+  details { margin-top: 22px; }
+  summary { width: fit-content; color: var(--muted); cursor: pointer; font-weight: 600; padding: 7px 4px; }
+  details .workspace { margin-top: 9px; }
+  @media (max-width: 790px) { .workspace { grid-template-columns: 1fr; } .side { grid-template-columns: 1fr 1fr; } }
+  @media (max-width: 580px) {
+    main { padding: 22px 16px; }
+    header { margin-bottom: 18px; }
+    .connection { justify-content: flex-start; gap: 7px; }
+    .connection button { font-size: 13px; }
+    .readouts, .side { grid-template-columns: 1fr; }
+    .readouts { gap: 8px; }
+    .panel { padding: 14px; }
+    .sensor { display: grid; grid-template-columns: 1fr auto; align-items: center; }
+    .sensor small { grid-column: 1; grid-row: 2; }
+    .sensor .reading { grid-column: 2; grid-row: 1 / 3; margin: 0; }
+    .actions { flex-basis: 100%; order: -1; }
+    canvas { height: 260px; }
+  }
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <h1>Incubator</h1>
+    <div class="connection">
+      <span class="mode" id="mode">Simulation</span>
+      <button type="button" id="demo">Simulation</button>
+      <button type="button" id="connect">Connect Arduino</button>
+      <button type="button" id="theme">Light mode</button>
+    </div>
+  </header>
+
+  <section class="readouts" aria-label="Temperature readings">
+    <article class="panel sensor" style="--accent:var(--air)">
+      <h2>Chamber air</h2><output class="reading"><span id="air">—</span> <span class="unit">°C</span></output>
+      <small>TMP117 · PID input</small>
+    </article>
+    <article class="panel sensor" style="--accent:var(--far)">
+      <h2>Far-side air</h2><output class="reading"><span id="far">—</span> <span class="unit">°C</span></output>
+      <small>DS18B20 #1</small>
+    </article>
+    <article class="panel sensor" style="--accent:var(--plate)">
+      <h2>Aluminum plate</h2><output class="reading"><span id="plate">—</span> <span class="unit">°C</span></output>
+      <small>DS18B20 #2</small>
+    </article>
+  </section>
+
+  <section class="panel control-bar" aria-label="Heater controls">
+    <div class="control-state">
+      <output class="status" id="status">Off</output>
+      <p class="status-line" id="message" role="status">Simulation is ready.</p>
+      <button id="reset" type="button" hidden>Clear E‑Stop</button>
+    </div>
+    <div class="actions">
+      <button id="power" type="button" aria-pressed="false">Turn on</button>
+      <button id="estop" type="button" aria-describedby="estop-hint">E‑Stop</button>
+    </div>
+    <small id="estop-hint" hidden>Software stop only. Disconnect the adapter to cut 12 V power.</small>
+  </section>
+
+  <details id="advanced">
+    <summary>Advanced</summary>
+    <div class="workspace">
+    <section class="panel">
+      <div class="chart-head">
+        <h2>Temperature history</h2>
+        <span class="muted">Up to 2 minutes</span>
+      </div>
+      <div class="legend" aria-label="Chart legend">
+        <span style="--accent:var(--air)">Chamber</span><span style="--accent:var(--far)">Far side</span>
+        <span style="--accent:var(--plate)">Plate</span><span style="--accent:var(--target)">Target</span>
+        <span style="--accent:var(--warning)">Warning</span>
+        <span style="--accent:var(--cutoff)">Shutdown</span>
+      </div>
+      <canvas id="chart" role="img" aria-label="Temperature history with target and shutdown lines"></canvas>
+      <p class="chart-note">Air difference <output id="delta">—</output></p>
+    </section>
+
+    <div class="side">
+      <section class="panel">
+        <div class="output-head"><h2>Heat and fan PWM</h2><output id="pwm" class="pwm-value">0/255</output></div>
+        <meter id="duty" min="0" max="255" value="0" aria-label="PWM duty cycle"></meter>
+        <div class="voltage"><output id="voltage">0.00 V</output></div>
+        <canvas id="voltageChart" role="img" aria-label="Estimated average voltage history from zero to 12 volts"></canvas>
+        <small class="hint">Estimated average at 12 V from the PWM command. Actual voltage and fan motion are unmeasured.</small>
+      </section>
+      <section class="panel">
+        <h2>Temperature settings</h2>
+        <div class="settings">
+          <label>Target (°C)<input id="target" type="number" min="20" max="37.25" step=".01" value="36.75"></label>
+          <label>Shutdown (°C)<input id="cutoff" type="number" min="20.25" max="37.5" step=".01" value="37.50"></label>
+          <label>Warning (°C)<input id="warning" type="number" min="20" max="37.49" step=".01" value="37.15"></label>
+        </div>
+        <small class="hint">Target and shutdown apply when you switch on. Shutdown is capped at 37.5 °C. Warning is visual.</small>
+      </section>
+    </div>
+    </div>
+  </details>
+</main>
+<script type="module" src="./dashboard.js"></script>
+</body>
+</html>
