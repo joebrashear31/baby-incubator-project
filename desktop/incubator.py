@@ -13,6 +13,7 @@ import subprocess
 import sys
 import tkinter as tk
 from dataclasses import dataclass, replace
+from datetime import datetime
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from time import monotonic
@@ -20,6 +21,8 @@ from tkinter import messagebox, ttk
 
 import serial
 from serial.tools.list_ports import comports
+
+from temperature_history import TestPlot
 
 THEME_FILE = Path.home() / ".config" / "incubator-dashboard" / "theme"
 PROBE_LAYOUT_FILE = THEME_FILE.with_name("probes.json")
@@ -37,14 +40,55 @@ PROBE_SURFACES = {
     "dark": ("#232d46", "#292742", "#1e3430"),
     "light": ("#e4edff", "#eee8fa", "#e1f2eb"),
 }
+FAIL_LIMIT = 5
+# Firmware kPlateCutoffC: the plate probe sits on the heaters and latches here in every mode.
+PLATE_CUTOFF_C = 60.0
+SENSOR_NAMES = {"CHAMBER": "chamber-air", "FAR": "far-air", "PLATE": "plate", "PROBE": "extra-probe"}
 FAULT_MESSAGES = {
-    "TMP117_FAULT": "The TMP117 chamber-air sensor is unavailable. Check SDA, SCL, power, and ground.",
+    **{f"{key}_TIMEOUT": f"{FAIL_LIMIT} consecutive {name} readings missed. Heat stopped. "
+                         "Restart once readings return."
+       for key, name in SENSOR_NAMES.items()},
+    "TMP117_FAULT": "TMP117 read failed.",
     "TEST_REQUIRES_TWO_DS18B20": "The Arduino needs both DS18B20 probes on D2 before it enables heat.",
     "DS18B20_FAULT": "A DS18B20 reading failed. Check D2, probe power and ground, and the 4.7 kΩ pull-up.",
     "SENSOR_DISAGREEMENT": "The temperature sensor readings disagree.",
     "SHUTDOWN_LATCHED": "The thermal limit latched. Check temperatures before resetting the Arduino.",
     "E_STOP_LATCHED": "E-Stop is latched. Clearing it leaves the output off.",
     "START_BLOCKED": "The Arduino rejected On. Check the sensor status and clear any latched stop first.",
+    "INVALID_OPEN_DUTY": "Use a fixed heater duty between 1% and 100%.",
+    "SENSORS_STARTING": "The Arduino is waiting for its first valid sensor readings.",
+    "ALREADY_RUNNING": "The Arduino reports that a heat or diagnostic run is already active.",
+    "LINK_TIMEOUT": "The Arduino stopped after it lost the USB heartbeat.",
+}
+# Per-sensor reason codes in the DATA line (firmware SensorState.reason).
+SENSOR_REASONS = {
+    "OK": "reading valid",
+    "ABSENT": "no sensor in this slot",
+    "PENDING": "no conversion yet",
+    "JUMP": "jumped more than 10 °C in one sample",
+    "RANGE": "out-of-range value",
+    "I2C_TIMEOUT": "the sensor bus timed out",
+    "NO_RESPONSE": "the sensor did not answer at address 0x48",
+    "WRITE_ERR": "the register request failed",
+    "INCOMPLETE": "the sensor returned an incomplete reading",
+    "WRONG_ID": "the sensor returned an unexpected device ID",
+    "DISCONNECTED_OR_CRC": "probe disconnected or CRC error (-127 °C)",
+    "POR_85": "probe returned its 85 °C power-on value",
+}
+MISSING_STATUSES = {f"{key}_MISSING": name for key, name in SENSOR_NAMES.items()}
+REASON_KEYS = ("air", "far", "plate")
+MISSING_KEYS = dict(zip(MISSING_STATUSES, REASON_KEYS))
+
+BLOCK_LABELS = {
+    **{status: f"Heating · {name} reading missed · holding power"
+       for status, name in MISSING_STATUSES.items()},
+    **{f"{key}_TIMEOUT": f"Heat stopped · {FAIL_LIMIT} {name} readings missed"
+       for key, name in SENSOR_NAMES.items()},
+    "TMP117_FAULT": "Heat blocked · TMP117 fault",
+    "TEST_REQUIRES_TWO_DS18B20": "Heat blocked · DS18B20 probes missing",
+    "DS18B20_FAULT": "Heat blocked · DS18B20 fault",
+    "SENSOR_DISAGREEMENT": "Heat blocked · sensor disagreement",
+    "SHUTDOWN_LATCHED": "Thermal shutdown latched",
 }
 LINK_TIMEOUT = 3.2
 USB_STARTUP_TIMEOUT = 7.0
@@ -91,20 +135,68 @@ class Reading:
     status: str = "OK"
     trigger: str = ""
     estop: bool = False
+    target_c: float = 37.0
+    cutoff_c: float = 37.5
+    fan_target: int | None = None
+    fan_duty: int | None = None
+    control_mode: str | None = None
+    heater_phase: str | None = None
+    pid_base_pwm: int | None = None
+    arduino_ms: int | None = None
+    reasons: tuple[str, str, str] | None = None
+    failures: tuple[int, int, int] | None = None
+
+    def cutoff_for(self, key):
+        """Return the latch temperature the firmware applies to this sensor now."""
+        return PLATE_CUTOFF_C if key == "plate" else self.cutoff_c
+
+    def sensor_fault(self, key):
+        """Return (reason, consecutive failures) for a sensor that missed, else None."""
+        if self.reasons is None:
+            return None
+        index = REASON_KEYS.index(key)
+        reason = self.reasons[index]
+        return None if reason in ("OK", "ABSENT") else (reason, self.failures[index])
 
     @classmethod
     def parse(cls, line):
         fields = line.split(",")
-        if len(fields) != 11 or fields[0] != "DATA" or fields[5] not in ("0", "1") or fields[10] not in ("0", "1"):
+        if (len(fields) not in (11, 13, 14, 17, 23) or fields[0] != "DATA"
+                or fields[5] not in ("0", "1") or fields[10] not in ("0", "1")):
             return None
         try:
             air, far, plate = map(float, fields[1:4])
             pwm = int(fields[4])
+            target_c, cutoff_c = map(float, fields[7:9])
+            fan_target, fan_duty = map(int, fields[11:13]) if len(fields) >= 13 else (None, None)
+            pid_base = int(fields[15]) if len(fields) >= 17 and fields[15] else None
+            arduino_ms = int(fields[16]) if len(fields) >= 17 else None
+            failures = tuple(map(int, fields[20:23])) if len(fields) == 23 else None
         except ValueError:
             return None
-        if not 0 <= pwm <= 255:
+        reasons = tuple(fields[17:20]) if len(fields) == 23 else None
+        if reasons is not None and (any(reason not in SENSOR_REASONS for reason in reasons)
+                                    or any(not 0 <= count <= 255 for count in failures)):
             return None
-        return cls(air, far, plate, pwm, fields[5] == "1", fields[6], fields[9], fields[10] == "1")
+        if not 0 <= pwm <= 255 or (pid_base is not None and not 0 <= pid_base <= 255):
+            return None
+        temperatures = [value if -55 <= value <= 150 else math.nan for value in (air, far, plate)]
+        if fan_target is not None and not (0 <= fan_target <= 100 and 0 <= fan_duty <= 100):
+            return None
+        if not 20 <= target_c < cutoff_c <= 37.5:
+            return None
+        mode = fields[13] if len(fields) >= 14 else None
+        if mode not in (None, "IDLE", "PID", "OPEN_LOOP", "HEAT_TO_TARGET", "TEST"):
+            return None
+        phase = fields[14] if len(fields) >= 17 else None
+        if phase not in (None, "OFF", "SAFETY_STOP", "PID", "WARMUP_FULL", "WARMUP_TAPER",
+                         "FIXED_POWER", "HEATER_TEST", "FAN_TEST", "SENSOR_HOLD"):
+            return None
+        if arduino_ms is not None and not 0 <= arduino_ms <= 0xFFFFFFFF:
+            return None
+        return cls(*temperatures, pwm, fields[5] == "1", fields[6], fields[9], fields[10] == "1",
+                   target_c, cutoff_c, fan_target, fan_duty, mode, phase, pid_base, arduino_ms,
+                   reasons, failures)
 
 
 def validate_limits(values):
@@ -156,8 +248,8 @@ class Dashboard:
     def __init__(self, root):
         self.root = root
         root.title("Incubator Control")
-        root.geometry("940x470")
-        root.minsize(705, 446)
+        root.geometry("980x800")
+        root.minsize(705, 526)
         root.protocol("WM_DELETE_WINDOW", self.close)
         self.style = ttk.Style(root)
         self.style.theme_use("clam")
@@ -167,9 +259,9 @@ class Dashboard:
             self.theme = "light" if THEME_FILE.read_text().strip() == "light" else "dark"
         except OSError:
             self.theme = "dark"
-        self.target, self.warning, self.cutoff = (3675, 3715, 3750)
+        self.target, self.warning, self.cutoff = (3700, 3715, 3750)
         self.simulation = True
-        self.reading = Reading(22.70, 22.60, 22.70)
+        self.reading = Reading(22.70, 22.60, 22.70, fan_target=0, fan_duty=0, control_mode="IDLE")
         self.port = None
         self.buffer = b""
         self.link_ready = False
@@ -182,8 +274,17 @@ class Dashboard:
         self.last_simulation = monotonic()
         self.pending = ""
         self.deadline = 0.0
+        self.start_acknowledged = False
+        self.last_event = tk.StringVar(root)
+        self.probe_status = {}
+        self.tmp117_read_error = ""
+        self.timeout_detail = ""
         self.off_acknowledged = False
         self.wants_on = False
+        self.fan_requested = False
+        self.simulation_fan_kick_until = 0.0
+        self.fan_setting = tk.DoubleVar(root, value=100)
+        self.fan_setting_text = tk.StringVar(root, "100%")
         self.settings_dialog = None
         self.arrange_dialog = None
         self.probe_order, names = load_probe_layout()
@@ -192,6 +293,7 @@ class Dashboard:
         self.probe_names = {key: tk.StringVar(root, names[key]) for key in PROBES}
         self.temperatures = {key: tk.StringVar(root) for key in PROBES}
         self.probe_cards = {}
+        self.test_plot = TestPlot(self)
         self.build()
         self.apply_theme()
         self.refresh()
@@ -215,8 +317,20 @@ class Dashboard:
                 self.style.layout(f"{name}.TFrame", [(element, {"sticky": "nsew"})])
 
     def build(self):
-        shell = ttk.Frame(self.root, padding=(28, 27))
-        shell.pack(fill="both", expand=True)
+        self.viewport = tk.Canvas(self.root, highlightthickness=0, yscrollincrement=24)
+        scrollbar = ttk.Scrollbar(self.root, orient="vertical", command=self.viewport.yview)
+        scrollbar.pack(side="right", fill="y")
+        self.viewport.configure(yscrollcommand=scrollbar.set)
+        self.viewport.pack(side="left", fill="both", expand=True)
+        shell = ttk.Frame(self.viewport, padding=(24, 18))
+        content = self.viewport.create_window(0, 0, window=shell, anchor="nw")
+        shell.bind("<Configure>", lambda _event: self.viewport.configure(
+            scrollregion=self.viewport.bbox("all")))
+        self.viewport.bind("<Configure>", lambda event: self.viewport.itemconfigure(
+            content, width=event.width))
+        self.root.bind("<MouseWheel>", self.scroll_dashboard)
+        self.root.bind("<Button-4>", self.scroll_dashboard)
+        self.root.bind("<Button-5>", self.scroll_dashboard)
         header = ttk.Frame(shell)
         header.pack(fill="x", pady=(0, 19))
         ttk.Label(header, text="Incubator control", style="Title.TLabel").pack(side="left")
@@ -243,6 +357,8 @@ class Dashboard:
             ttk.Label(value, text="°C",
                       style=f"{key}.Unit.TLabel").pack(side="left", anchor="s", pady=(0, 9), padx=(5, 0))
             ttk.Label(card, text=chip, style=f"{key}.Chip.TLabel").pack(anchor="w")
+            self.probe_status[key] = ttk.Label(card, style=f"{key}.Chip.TLabel")
+            self.probe_status[key].pack(anchor="w", pady=(3, 0))
         self.place_probe_cards()
 
         controls = ttk.Frame(shell, style="Card.TFrame", padding=(16, 13))
@@ -255,16 +371,45 @@ class Dashboard:
         self.output_label.pack(anchor="w", pady=(3, 0))
         self.estop_button = ttk.Button(controls, text="E-Stop", command=self.estop, style="EStop.TButton")
         self.estop_button.pack(side="right")
-        self.power_button = ttk.Button(controls, command=self.toggle_power, style="Power.TButton")
+        self.power_button = ttk.Button(controls, command=lambda: self.toggle_power(to_target=True),
+                                       style="Power.TButton")
         self.power_button.pack(side="right", padx=(8, 10))
+        fan_row = ttk.Frame(shell, padding=(4, 8))
+        fan_row.pack(fill="x")
+        ttk.Label(fan_row, text="Fans", style="Section.TLabel").pack(side="left")
+        self.fan_scale = ttk.Scale(fan_row, from_=50, to=100, variable=self.fan_setting,
+                                   command=self.update_fan_setting, length=170)
+        self.fan_scale.pack(side="left", padx=(10, 6))
+        ttk.Label(fan_row, textvariable=self.fan_setting_text, width=5).pack(side="left")
+        self.fan_apply = ttk.Button(fan_row, text="Set fan", command=self.apply_fan)
+        self.fan_apply.pack(side="left", padx=(4, 6))
+        self.fan_off = ttk.Button(fan_row, text="Fan off", command=lambda: self.set_fan(0))
+        self.fan_off.pack(side="left")
+        self.fan_readout = ttk.Label(shell, style="Muted.TLabel")
+        self.fan_readout.pack(anchor="w", padx=4)
+
         ttk.Label(shell, textvariable=self.note, style="Muted.TLabel", wraplength=620,
                   justify="left").pack(anchor="w", pady=(12, 9))
+        self.event_label = ttk.Label(shell, textvariable=self.last_event, style="Muted.TLabel",
+                                     wraplength=620, justify="left")
+        self.event_label.pack(anchor="w")
         footer = ttk.Frame(shell)
         footer.pack(fill="x")
         ttk.Button(footer, text="Settings…", command=self.settings).pack(side="right")
         ttk.Button(footer, text="Arrange Probes…", command=self.arrange_probes).pack(
             side="right", padx=(0, 8))
         self.reset_button = ttk.Button(footer, text="Clear E-Stop", command=self.clear_estop)
+
+        self.test_plot.build(shell)
+
+    def scroll_dashboard(self, event):
+        if isinstance(event.widget, (ttk.Combobox, ttk.Spinbox)):
+            return
+        if event.num in (4, 5):
+            direction = -1 if event.num == 4 else 1
+        else:
+            direction = -1 if event.delta > 0 else 1
+        self.viewport.yview_scroll(direction, "units")
 
     def place_probe_cards(self):
         for position, key in enumerate(self.probe_order):
@@ -334,6 +479,7 @@ class Dashboard:
             for key, name in names.items():
                 self.probe_names[key].set(name)
             self.place_probe_cards()
+            self.test_plot.draw()
             dialog.destroy()
 
         buttons = ttk.Frame(panel)
@@ -342,8 +488,10 @@ class Dashboard:
         ttk.Button(buttons, text="Cancel", command=dialog.destroy).pack(side="right", padx=(0, 8))
 
     def apply_theme(self):
-        background, card, border, foreground, muted, power, ink = THEMES[self.theme]
+        self.theme_colors = THEMES[self.theme]
+        background, card, border, foreground, muted, power, ink = self.theme_colors
         self.root.configure(background=background)
+        self.viewport.configure(background=background)
         self.style.configure("TFrame", background=background)
         self.style.configure("ControlBody.TFrame", background=card)
         self.style.configure("TLabel", background=background, foreground=foreground, font=("Helvetica Neue", 13))
@@ -381,6 +529,7 @@ class Dashboard:
             self.style.configure(style, padding=(18, 9), font=("Helvetica Neue", size, "bold"))
             self.style.map(style, foreground=[("disabled", muted), ("!disabled", text)])
         self.theme_button.configure(text="Light mode" if self.theme == "dark" else "Dark mode")
+        self.test_plot.draw()
 
     def toggle_theme(self):
         self.theme = "light" if self.theme == "dark" else "dark"
@@ -396,11 +545,44 @@ class Dashboard:
             return self.reading
         return None
 
+    def record_event(self, reason, sample=None):
+        timestamp = datetime.now().strftime("%H:%M:%S")
+        event = f"{timestamp} · {reason}"
+        if sample:
+            readings = []
+            for key, (_, chip) in PROBES.items():
+                value = getattr(sample, key)
+                display = f"{value:.2f} °C" if math.isfinite(value) else "unavailable"
+                readings.append(f"{chip} {display}")
+            event += "\n" + "  ·  ".join(readings)
+        self.last_event.set("Last event · " + event)
+        self.test_plot.log_event(event.replace("\n", " · "))
+
     def refresh(self):
         sample = self.current()
         values = {key: getattr(sample, key) if sample else math.nan for key in PROBES}
         for key, value in values.items():
             self.temperatures[key].set(f"{value:.2f}" if math.isfinite(value) else "—")
+            color = self.theme_colors[4]
+            if not sample:
+                label = "No live data"
+            elif self.simulation:
+                label = "Simulated"
+            elif fault := sample.sensor_fault(key):
+                reason, count = fault
+                label = f"Missed · {reason} · {count}/{FAIL_LIMIT}" if count else f"Waiting · {reason}"
+                color = "#ffb4ab" if self.theme == "dark" else "#a51c14"
+            elif not math.isfinite(value) or (key == "air" and sample.status == "TMP117_FAULT"):
+                label = "Unavailable"
+                color = "#ffb4ab" if self.theme == "dark" else "#a51c14"
+            elif value >= sample.cutoff_for(key):
+                label = "At or above cutoff"
+                color = "#ffb4ab" if self.theme == "dark" else "#a51c14"
+                color = "#ffb4ab" if self.theme == "dark" else "#a51c14"
+            else:
+                label = "● Connected"
+                color = "#82e3ac" if self.theme == "dark" else "#096332"
+            self.probe_status[key].configure(text=label, foreground=color)
         self.mode_label.configure(text=("Arduino USB" if self.link_ready else "Connecting") if self.port else
                                   "Simulation" if self.simulation else "Disconnected")
         self.usb_button.configure(text="Disconnect" if self.port else "Connect USB")
@@ -414,22 +596,69 @@ class Dashboard:
         elif estop:
             state = "E-Stop latched"
         elif sample.status != "OK":
-            state = "Heat blocked"
+            state = BLOCK_LABELS.get(sample.status, "Heat blocked")
         elif on and max(values.values()) >= self.warning / 100:
             state = "Temperature warning"
+        elif on:
+            state = {
+                "WARMUP_FULL": "Warm-up at full power",
+                "WARMUP_TAPER": "Tapering to target" if sample.control_mode == "HEAT_TO_TARGET" else "Tapering into PID",
+            }.get(sample.heater_phase, {
+                "OPEN_LOOP": "Fixed-power heat",
+                "HEAT_TO_TARGET": "Full power to target",
+            }.get(sample.control_mode, "Heat control enabled"))
         else:
-            state = "Control enabled" if on else "Output off"
+            state = "Heat off"
         self.state_label.configure(text=state)
-        self.power_button.configure(text="Turn off" if on else "Turn on")
+        self.power_button.configure(text="Heat off" if on else "Heat on")
         enabled = sample and not self.pending and (on or (not estop and sample.status == "OK"))
-        self.power_button.state(["!disabled"] if enabled else ["disabled"])
+        can_start_full = sample and sample.control_mode is not None
+        self.can_switch_heat = bool(enabled)
+        self.power_button.state(["!disabled"] if enabled and (on or can_start_full) else ["disabled"])
         self.estop_button.state(["!disabled"] if self.link_ready or self.simulation else ["disabled"])
         if estop:
             self.reset_button.pack(side="left")
         else:
             self.reset_button.pack_forget()
-        self.output_detail.set(f"D9 command {sample.pwm}/255  ·  {12 * sample.pwm / 255:.2f} V estimated"
+        self.output_detail.set(f"Heater PWM {sample.pwm}/255  ·  {100 * sample.pwm / 255:.0f}% duty"
                                if sample else "No output command verified")
+        if sample and sample.fan_target is not None:
+            self.fan_readout.configure(text=f"Q5 target {sample.fan_target}%  ·  PWM command {sample.fan_duty}%")
+        else:
+            self.fan_readout.configure(
+                text="Upload the current sketch for fan control." if sample else "Fan telemetry unavailable.")
+        can_start_fans = sample and sample.fan_target is not None and sample.status == "OK" and not estop
+        for control in (self.fan_scale, self.fan_apply):
+            control.state(["!disabled"] if can_start_fans else ["disabled"])
+        can_stop_fans = sample and sample.fan_target is not None and (
+            sample.fan_target or sample.fan_duty or self.fan_requested)
+        self.fan_off.state(["!disabled"] if can_stop_fans else ["disabled"])
+        self.test_plot.sync_controls()
+
+    def update_fan_setting(self, value):
+        self.fan_setting_text.set(f"{round(float(value))}%")
+
+    def apply_fan(self):
+        self.set_fan(round(self.fan_setting.get()))
+
+    def set_fan(self, target):
+        sample = self.current()
+        if not sample or sample.fan_target is None:
+            return
+        if target and (sample.estop or sample.status != "OK"):
+            return
+        if self.simulation:
+            if target and not sample.fan_target:
+                self.simulation_fan_kick_until = monotonic() + 1.2
+                self.reading = replace(sample, fan_target=target, fan_duty=100)
+            else:
+                self.reading = replace(sample, fan_target=target,
+                                       fan_duty=sample.fan_duty if target else 0)
+        else:
+            self.fan_requested = target > 0
+            self.last_ping = monotonic()
+            self.send(f"FAN {target:03d}")
+        self.refresh()
 
     def choose_port(self):
         if self.port:
@@ -476,7 +705,9 @@ class Dashboard:
 
         def simulation():
             self.simulation = True
-            self.reading = Reading(22.70, 22.60, 22.70)
+            self.reading = Reading(22.70, 22.60, 22.70, fan_target=0, fan_duty=0, control_mode="IDLE")
+            self.test_plot.set_source("Simulation")
+            self.last_event.set("")
             self.note.set("Simulation ready")
             dialog.destroy()
             self.refresh()
@@ -495,6 +726,9 @@ class Dashboard:
         self.port = serial.Serial(device, 115200, timeout=0, write_timeout=.2,
                                   exclusive=True if os.name == "posix" else None)
         self.simulation = False
+        self.last_event.set("")
+        self.tmp117_read_error = ""
+        self.test_plot.set_source("Arduino USB")
         self.reading = None
         self.last_data = 0.0
         self.buffer = b""
@@ -507,6 +741,7 @@ class Dashboard:
         self.note.set("USB port opened. Waiting for the Arduino to restart and send dashboard data…")
 
     def disconnect(self, note="Arduino disconnected.", send_stop=True):
+        self.test_plot.log_event(note)
         port, self.port = self.port, None
         if port:
             try:
@@ -522,6 +757,8 @@ class Dashboard:
         self.link_ready = False
         self.pending = ""
         self.wants_on = False
+        self.fan_requested = False
+        self.test_plot.set_source("Disconnected")
         self.note.set(note)
         self.refresh()
 
@@ -529,6 +766,8 @@ class Dashboard:
         try:
             payload = (command + "\n").encode("ascii")
             if self.port.write(payload) == len(payload):
+                if command != "PING":
+                    self.test_plot.log_event(f"Sent {command}")
                 return True
         except (OSError, serial.SerialException):
             pass
@@ -536,32 +775,60 @@ class Dashboard:
         return False
 
     def command(self, state, command):
+        if state == "on":
+            self.start_acknowledged = False
         self.pending = state
         self.off_acknowledged = False
         self.deadline = monotonic() + LINK_TIMEOUT
         self.send(command)
         self.refresh()
 
-    def toggle_power(self):
+    def toggle_power(self, open_duty=None, *, to_target=False):
         sample = self.current()
-        if not sample or self.pending or sample.estop or sample.status != "OK":
+        if not sample or self.pending or sample.estop or (sample.status != "OK" and not sample.on):
             return
+        if not sample.on and open_duty is not None and (
+            not 1 <= open_duty <= 100 or sample.control_mode is None
+        ):
+            return
+        if not sample.on:
+            self.last_event.set("")
+            self.tmp117_read_error = ""
+            self.note.set("Starting heat…")
+            self.test_plot.begin_run()
         if self.simulation:
-            self.reading = replace(sample, on=not sample.on, pwm=0)
+            mode = "IDLE"
+            pwm = 0
+            if not sample.on and to_target:
+                mode, pwm = "HEAT_TO_TARGET", 255
+            elif not sample.on and open_duty is not None:
+                mode, pwm = "OPEN_LOOP", (open_duty * 255 + 50) // 100
+            elif not sample.on:
+                mode = "PID"
+            self.reading = replace(sample, on=not sample.on, pwm=pwm, control_mode=mode)
             self.note.set("Simulation off" if sample.on else "Simulation on")
         elif sample.on:
             self.wants_on = False
-            self.command("off", "STOP")
+            self.command("off", "HEAT_OFF" if sample.fan_target is not None else "STOP")
         else:
             self.wants_on = True
             self.last_ping = monotonic()
-            self.command("on", f"START {self.target:04d} {self.cutoff:04d}")
+            limits = f"{self.target:04d} {self.cutoff:04d}"
+            if to_target:
+                command = f"HEAT {limits}"
+            elif open_duty is not None:
+                command = f"OPEN {open_duty:03d} {limits}"
+            else:
+                command = f"START {limits}"
+            self.command("on", command)
         self.refresh()
 
     def estop(self):
         self.wants_on = False
+        self.fan_requested = False
         if self.simulation:
-            self.reading = replace(self.reading, estop=True, on=False, pwm=0)
+            self.reading = replace(self.reading, estop=True, on=False, pwm=0, fan_target=0,
+                                   fan_duty=0, control_mode="IDLE")
             self.note.set("Simulation E-Stop latched")
         elif self.port:
             self.command("estop", "ESTOP")
@@ -579,12 +846,38 @@ class Dashboard:
         self.refresh()
 
     def receive(self, line):
+        if line.startswith(("ACK,", "ERR,", "INFO,")):
+            self.test_plot.log_event(f"Arduino {line}")
+        if line.startswith("INFO,TMP117_READ_FAILED,"):
+            reason = line.rsplit(",", 1)[1]
+            self.tmp117_read_error = SENSOR_REASONS.get(reason, reason)
+        if line.startswith("INFO,SENSOR_TIMEOUT,"):
+            fields = line.split(",")
+            code = fields[3] if len(fields) > 3 else ""
+            # The DATA line that follows carries <SENSOR>_TIMEOUT and records the event.
+            self.timeout_detail = SENSOR_REASONS.get(code, code)
+            return
+        if line.startswith("INFO,TARGET_REACHED,"):
+            self.wants_on = False
+            if self.pending == "on":
+                self.pending = ""
+            if self.reading:
+                self.reading = replace(self.reading, on=False, pwm=0, control_mode="IDLE")
+            air = line.rsplit(",", 1)[1]
+            self.note.set(f"Target reached. Chamber air {air} °C. Heat is off.")
+            self.record_event(self.note.get())
+            return
         sample = Reading.parse(line)
         if sample:
             first_reading = self.last_data == 0
-            previous_status = self.reading.status if self.reading else "OK"
+            previous_status = self.reading.status if self.reading else None
+            # INFO,SENSOR_TIMEOUT applies only to the DATA line right after it.
+            timeout_detail, self.timeout_detail = self.timeout_detail, ""
+            was_on = bool(self.reading and self.reading.on)
             self.last_data = monotonic()
             self.reading = sample
+            if sample.status != "TMP117_FAULT":
+                self.tmp117_read_error = ""
             if self.off_acknowledged and self.pending in ("off", "reset") and not sample.on and sample.pwm == 0:
                 if self.pending == "off" or not sample.estop:
                     self.link_ready = True
@@ -597,22 +890,59 @@ class Dashboard:
                     self.command("off", "STOP")
                     self.last_handshake = monotonic()
                 return
+            self.test_plot.add_sample(self.last_data, sample)
+            if sample.status in MISSING_STATUSES and (sample.on or sample.fan_target):
+                if self.pending == "on":
+                    self.pending = ""
+                key = MISSING_KEYS.get(sample.status)
+                fault = key and sample.sensor_fault(key)
+                detail = (f" ({SENSOR_REASONS.get(fault[0], fault[0])}, {fault[1]}/{FAIL_LIMIT})"
+                          if fault else "")
+                note = (f"{MISSING_STATUSES[sample.status].capitalize()} reading missed{detail}. "
+                        f"Output held; it stops at {FAIL_LIMIT} in a row.")
+                if previous_status != sample.status:
+                    self.record_event(note, sample)
+                self.note.set(note)
+                return
             if sample.status != "OK":
+                heat_interrupted = was_on or self.wants_on or self.pending == "on"
                 self.wants_on = False
+                self.fan_requested = False
                 if self.pending == "on":
                     self.pending = ""
                 status = FAULT_MESSAGES.get(sample.status, sample.status.replace("_", " ").title())
-                self.note.set(f"{status} · {sample.trigger}" if sample.trigger else status)
+                note = f"{status} · {sample.trigger}" if sample.trigger else status
+                if sample.status == "TMP117_FAULT" and self.tmp117_read_error:
+                    note = f"TMP117 read failed ({self.tmp117_read_error})."
+                if sample.status.endswith("_TIMEOUT") and timeout_detail:
+                    note = f"{note} Last fault: {timeout_detail}."
+                if sample.status == "SHUTDOWN_LATCHED":
+                    trigger = sample.trigger or "unknown sensor"
+                    note = f"Thermal stop latched · {trigger} · cutoff {sample.cutoff_c:.2f} °C"
+                if heat_interrupted or previous_status != sample.status:
+                    if heat_interrupted:
+                        prefix = "Heat stopped" if was_on else "Start unconfirmed"
+                    else:
+                        prefix = "Fault observed"
+                    self.record_event(f"{prefix} · {note}", sample)
+                self.note.set(note)
             elif self.pending == "on" and sample.on:
                 self.pending = ""
-                self.note.set("Arduino accepted On. The D9 command shows what it is requesting.")
+                note = ("Open-loop step active. Heater duty is fixed."
+                        if sample.control_mode == "OPEN_LOOP" else "Arduino accepted Heat on.")
+                self.note.set(note)
             elif not self.pending and not sample.on and self.wants_on:
                 self.wants_on = False
-                self.note.set("Arduino reports output off.")
-            elif previous_status != "OK" and not self.pending and not sample.on:
-                self.note.set("Arduino ready. Output is off.")
+                note = "The Arduino stopped heating and reported no fault."
+                self.record_event(note, sample)
+                self.note.set(note)
+            elif previous_status not in (None, "OK") and not self.pending:
+                self.note.set("Sensors OK. Heat is off." if not sample.on else "Sensors OK. Heat is on.")
             return
-        if line == "ACK,STOP" and self.pending == "off":
+        if line in ("ACK,START", "ACK,OPEN", "ACK,HEAT") and self.pending == "on":
+            self.start_acknowledged = True
+            self.note.set("Arduino accepted the start command. Waiting for heater telemetry.")
+        elif line in ("ACK,STOP", "ACK,HEAT_OFF") and self.pending == "off":
             self.off_acknowledged = True
             if self.reading:
                 self.reading = replace(self.reading, on=False, pwm=0)
@@ -625,13 +955,35 @@ class Dashboard:
             self.off_acknowledged = False
             self.wants_on = False
             if self.reading:
-                self.reading = replace(self.reading, estop=True, on=False, pwm=0)
+                fan_off = 0 if self.reading.fan_target is not None else None
+                self.reading = replace(self.reading, estop=True, on=False, pwm=0,
+                                       fan_target=fan_off, fan_duty=fan_off)
+            self.fan_requested = False
             self.note.set("E-Stop latched. Output is off.")
+        elif line.startswith("ACK,FAN,"):
+            self.fan_requested = line.rsplit(",", 1)[1] != "0"
+        elif line in ("ERR,FAN_BLOCKED", "ERR,FAN_INVALID"):
+            self.fan_requested = bool(self.reading and self.reading.fan_target)
+            self.note.set("Fan command rejected. Check the sensor status and end any Serial Monitor test.")
         elif line.startswith("ERR,"):
+            was_heating = self.wants_on or self.pending == "on"
             self.pending = ""
             self.wants_on = False
-            status = line.split(",", 1)[1]
-            self.note.set(FAULT_MESSAGES.get(status, status.replace("_", " ").title()))
+            _, status, *details = line.split(",", 3)
+            if status == "LINK_TIMEOUT":
+                self.fan_requested = False
+            if status == "START_BLOCKED" and details:
+                reason = details[0]
+                note = FAULT_MESSAGES.get(reason, reason.replace("_", " ").title())
+                if len(details) > 1:
+                    note = f"{note} · {details[1]}"
+            else:
+                note = FAULT_MESSAGES.get(status, status.replace("_", " ").title())
+            if was_heating or status == "START_BLOCKED":
+                self.record_event("Start blocked · " + note if status == "START_BLOCKED" else note)
+                if status == "START_BLOCKED" and details and details[0] == "TMP117_FAULT":
+                    note = "Start rejected on a TMP117 read. Check the live probe status above."
+            self.note.set(note)
         elif not self.link_ready and line.startswith(
             ("HEATER COMMAND:", "HEAT/FAN COMMAND:", "elapsed_ms,", "DATA,")
         ):
@@ -668,28 +1020,50 @@ class Dashboard:
                 note = "USB opened, but no serial data arrived. Close Serial Monitor, check the sketch, and reconnect."
             self.disconnect(note, send_stop=False)
             return
-        if (self.pending and now >= self.deadline) or (self.wants_on and not self.current()):
+        active = self.wants_on or self.fan_requested
+        if (self.pending and now >= self.deadline) or (active and not self.current()):
+            if self.pending == "on":
+                self.record_event(
+                    "Arduino accepted Heat on, but running telemetry did not arrive."
+                    if self.start_acknowledged else "Arduino did not acknowledge Heat on over USB."
+                )
+            elif self.wants_on and not self.current():
+                self.record_event("Heater telemetry over USB stopped arriving.")
             self.wants_on = False
+            self.fan_requested = False
             if self.pending != "off":
                 self.command("off", "STOP")
             else:
                 self.disconnect("Output off could not be confirmed. USB session closed.", send_stop=False)
-        elif self.wants_on and now - self.last_ping >= .9:
+        elif active and now - self.last_ping >= .9:
             self.last_ping = now
             self.send("PING")
 
     def simulate(self):
         sample = self.reading
-        pwm = round(max(0, min(255, 75 + (self.target / 100 - sample.air) * 40))) if sample.on else 0
+        pwm = 0
+        if sample.on:
+            pwm = (round(255 * max(0, min(1, self.target / 100 - sample.air)))
+                   if sample.control_mode == "HEAT_TO_TARGET" else sample.pwm if sample.control_mode == "OPEN_LOOP" else
+                   round(max(0, min(255, 75 + (self.target / 100 - sample.air) * 40))))
         air = sample.air + .055 * (22.70 + 48 * pwm / 255 - sample.air)
         far = sample.far + .08 * (air - .12 - sample.far)
         plate = sample.plate + .09 * (air + 1.1 * pwm / 255 - sample.plate)
-        if sample.on and max(air, far, plate) >= self.cutoff / 100:
+        fan_duty = sample.fan_duty
+        if sample.fan_target and monotonic() >= self.simulation_fan_kick_until:
+            difference = sample.fan_target - fan_duty
+            fan_duty += max(-25, min(25, difference))
+        if sample.on and (max(air, far) >= self.cutoff / 100 or plate >= PLATE_CUTOFF_C):
             self.reading = replace(sample, air=air, far=far, plate=plate, on=False, pwm=0,
-                                   status="SHUTDOWN_LATCHED")
+                                   status="SHUTDOWN_LATCHED", fan_target=0, fan_duty=0, control_mode="IDLE")
+            self.record_event("Simulated thermal shutdown", self.reading)
             self.note.set("Simulated thermal shutdown. Reopen Simulation to reset.")
+        elif sample.on and sample.control_mode == "HEAT_TO_TARGET" and air >= self.target / 100:
+            self.reading = replace(sample, air=air, far=far, plate=plate, on=False, pwm=0,
+                                   fan_duty=fan_duty, control_mode="IDLE")
+            self.note.set(f"Target reached. Chamber air {air:.2f} °C. Heat is off.")
         else:
-            self.reading = replace(sample, air=air, far=far, plate=plate, pwm=pwm)
+            self.reading = replace(sample, air=air, far=far, plate=plate, pwm=pwm, fan_duty=fan_duty)
 
     def poll(self):
         now = monotonic()
@@ -698,6 +1072,8 @@ class Dashboard:
         elif self.simulation and now - self.last_simulation >= .5:
             self.last_simulation = now
             self.simulate()
+            self.test_plot.add_sample(now, replace(self.reading, target_c=self.target / 100,
+                                                  cutoff_c=self.cutoff / 100))
         self.refresh()
         self.root.after(100, self.poll)
 
@@ -746,6 +1122,8 @@ class Dashboard:
     def close(self):
         if self.port:
             self.disconnect()
+        else:
+            self.test_plot.stop_recording("")
         self.root.destroy()
 
 

@@ -1,0 +1,22 @@
+Section,From,To,Purpose_or_note
+Power,Arduino 5V,Breadboard red + rail,Low-current 5 V supply
+Power,Arduino GND,Breadboard blue - rail,Shared low-current ground
+DS18B20,Red/VDD,Breadboard red + rail,Confirm probe wire colors
+DS18B20,Black/GND,Breadboard blue - rail,Confirm probe wire colors
+DS18B20,Yellow or white/DATA,J10,DATA node
+DS18B20,Arduino D2,H10,Shares connected row F10-J10
+DS18B20,4.7 kohm resistor leg 1,G10,Shares DATA node
+DS18B20,4.7 kohm resistor leg 2,Breadboard red + rail,DATA pull-up
+TMP117,VIN,Breadboard red + rail,Sensor power
+TMP117,GND,Breadboard blue - rail,Shared ground
+TMP117,SDA,Arduino A4/SDA,I2C data
+TMP117,SCL,Arduino A5/SCL,I2C clock
+MOSFET,Gate at J1,220 ohm resistor leg 1,Gate-current limiting
+MOSFET,220 ohm resistor leg 2,Arduino D9,Heater-control signal
+MOSFET,Gate row J1,10 kohm resistor leg 1,Gate pull-down
+MOSFET,10 kohm resistor leg 2,Breadboard blue - rail,Holds MOSFET off at reset
+MOSFET,Drain at J2,LED cathode short leg,Switched LED return
+MOSFET,Source at J3,Breadboard blue - rail,Shared ground
+LED,Breadboard red + rail,1 kohm resistor leg 1,LED current limiting
+LED,1 kohm resistor leg 2,LED anode long leg,LED positive
+LED,LED cathode short leg,MOSFET Drain row J2,MOSFET-controlled return
