@@ -114,6 +114,130 @@ reports `SENSOR_DISAGREEMENT`. The sketch retries both sensors on later samples.
 It does not implement PID control or authorize connecting the real heater in
 this milestone.
 
+## Multi-probe heater firmware
+
+[`firmware/IncubatorMultiProbe/IncubatorMultiProbe.ino`](firmware/IncubatorMultiProbe/IncubatorMultiProbe.ino)
+drives the four heater outputs and the fan from the desktop dashboard
+([`desktop/incubator.py`](desktop/incubator.py)). It reads three sensors once
+per second:
+
+| Sensor | Role | Status name |
+| --- | --- | --- |
+| TMP117 (I2C, 0x48) | Chamber air, control input | `CHAMBER` |
+| DS18B20 #1 (D2) | Far-side air | `FAR` |
+| DS18B20 #2 (D2) | Aluminum plate | `PLATE` |
+
+DS18B20 roles follow the OneWire ROM search order, not physical position. The
+ROM addresses print at boot.
+
+### Sensor fault handling
+
+Each sample sorts every sensor reading into one of four classes:
+
+| Class | Meaning | Effect |
+| --- | --- | --- |
+| VALID | Plausible reading below the cutoff. | Resets that sensor's miss counter. |
+| PENDING | TMP117 returned `0x8000` (no conversion yet). | Keeps the last valid value. The counter is unchanged. A fourth PENDING in a row counts as FAILED. |
+| FAILED | Bus error, out of range, or implausible (see below). | Adds one to that sensor's miss counter. |
+| OVERTEMP | Plausible reading at or above that sensor's latch limit. | Latches `SHUTDOWN_LATCHED` immediately. |
+
+A reading counts as FAILED, not as a real temperature, when:
+
+- it jumps more than 10 °C from that sensor's last valid reading in one sample;
+- a DS18B20 reports exactly 85.00 °C (its power-on value).
+
+After 5 misses in a row, the next reading becomes the new baseline. A real
+overtemperature that persists therefore still latches the shutdown within about
+6 s. The 40 °C hardware cutoffs remain the backstop.
+
+During an active run (Heat, PID, fixed power, heater test, or fans only), the
+heaters hold their last PWM while every sensor's miss counter is below 5:
+
+- When the chamber sensor is the one missing, the phase is `SENSOR_HOLD` and the
+  last command is reused. The taper and the PID are not updated from stale data.
+- At 5 consecutive misses on any sensor, all output stops. The status is
+  `CHAMBER_TIMEOUT`, `FAR_TIMEOUT` or `PLATE_TIMEOUT` for that sample, and the
+  firmware prints `INFO,SENSOR_TIMEOUT,<SENSOR>,<reason>`.
+- Starting any run still requires every sensor to read VALID on the latest
+  sample. Counters reset on `START`, `OPEN` and `HEAT`.
+
+The TMP117 result register is read every sample. The device ID is re-checked
+only after an I2C bus error.
+
+### Plate limit for fixed-power (OPEN) runs
+
+To measure how hot the heater pads get, the plate probe (DS18B20 #2) uses a
+60 °C latch during fixed-power `OPEN` runs, fan-only runs, and idle. In every
+mode, the chamber air (TMP117) and far-side air (DS18B20 #1) still latch at the
+run's cutoff (37.5 °C at most). Heat, PID and heater `TEST` runs keep the normal
+cutoff for the plate too.
+
+After a pad test, `HEAT` and `START` are rejected with
+`ERR,START_BLOCKED,PLATE_ABOVE_CUTOFF`, and `TEST` with `ERR,TEST_BLOCKED`,
+until the plate's last valid reading falls below the cutoff. This avoids a latch
+on the first sample of the next run. Another `OPEN` run is still allowed.
+
+Stay at the bench during a pad test. The 40 °C hardware cutoffs may trip before
+the plate reaches 60 °C.
+
+### Status values while running
+
+| Status | Meaning |
+| --- | --- |
+| `OK` | All sensors valid. |
+| `CHAMBER_MISSING`, `FAR_MISSING`, `PLATE_MISSING` | That sensor missed this sample. Output is held. |
+| `CHAMBER_TIMEOUT`, `FAR_TIMEOUT`, `PLATE_TIMEOUT` | 5 misses in a row. Output stopped. Restart once readings return. |
+| `TMP117_FAULT`, `DS18B20_FAULT` | A sensor is not valid while idle. Starting is blocked. |
+| `TEST_REQUIRES_TWO_DS18B20` | Exactly two DS18B20 probes were not found at boot. |
+| `SHUTDOWN_LATCHED` | A valid reading reached its latch limit (the cutoff, or 60 °C for the plate in `OPEN` runs and idle). Reset the Arduino to clear it. |
+| `E_STOP_LATCHED` | E-Stop is latched. |
+
+### DATA line
+
+The firmware prints one `DATA` line per sample with 23 comma-separated fields:
+
+```text
+DATA,air_c,far_c,plate_c,pwm,on,status,target_c,cutoff_c,trigger,estop,fan_target,fan_duty,mode,phase,pid_base,arduino_ms,air_reason,far_reason,plate_reason,air_misses,far_misses,plate_misses
+```
+
+Temperatures are `nan` unless that sensor's reading was valid. The reason codes
+are:
+
+| Reason | Sensor | Meaning |
+| --- | --- | --- |
+| `OK` | All | Reading valid. |
+| `ABSENT` | DS18B20 | No probe in this slot. |
+| `PENDING` | TMP117 | No conversion yet (`0x8000`). |
+| `I2C_TIMEOUT`, `NO_RESPONSE`, `WRITE_ERR`, `INCOMPLETE` | TMP117 | I2C bus error. |
+| `WRONG_ID` | TMP117 | Device ID was not 0x0117. |
+| `DISCONNECTED_OR_CRC` | DS18B20 | Probe returned -127 °C (missing or CRC error). |
+| `POR_85` | DS18B20 | Probe returned its 85.00 °C power-on value. |
+| `RANGE` | All | Reading outside the sensor's range. |
+| `JUMP` | All | More than 10 °C from the last valid reading in one sample. |
+
+The dashboard also accepts the older 11-, 13-, 14- and 17-field lines. Its probe
+cards show the reason and count, for example `Missed · DISCONNECTED_OR_CRC · 3/5`.
+Recorded CSV files end with six columns: `tmp117_reason`, `ds18b20_1_reason`,
+`ds18b20_2_reason`, `tmp117_failures`, `ds18b20_1_failures` and
+`ds18b20_2_failures`.
+
+### Automated tests
+
+The firmware tests build the real sketch on the computer against simulated
+TMP117 and DS18B20 readings. They cover the hold, the 5-miss timeout, the
+plausibility checks, and the shutdown latch. They need a C++17 compiler and do
+not touch the hardware.
+
+```bash
+firmware/tests/host/run.sh
+```
+
+The dashboard tests check `DATA` line parsing. Run them from the repository root:
+
+```bash
+uv run --with pytest --with "pyserial>=3.5,<4" pytest desktop/tests
+```
+
 ## Manual verification
 
 Record the result of each check before adding another sensor or heater control.
