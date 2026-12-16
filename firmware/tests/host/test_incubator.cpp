@@ -284,27 +284,30 @@ void openRunKeepsAirCutoff() {
   CHECK(field(kTrigger) == "TMP117 AIR");
 }
 
-void heatRunKeepsPlateCutoff() {
+void heatRunLetsPlateReach60() {
+  // 2026-12-15 23:31: Heat latched on the plate at 37.50 C with chamber air 28.6 C.
   boot();
   command("HEAT 3700 3750");
-  rampPlate(25.0F, 37.5F);
+  setChamber(28.6F);
+  step();
+  rampPlate(25.0F, 59.5F);
+  CHECK(field(kStatus) == "OK");
+  CHECK(field(kOn) == "1");
+  CHECK(intField(kPwm) == 255);
+  g_probeC[1] = 60.0F;
+  step();
   CHECK(field(kStatus) == "SHUTDOWN_LATCHED");
   CHECK(field(kTrigger) == "DS18B20 #2");
 }
 
-void hotPlateAfterOpenBlocksHeatWithoutLatch() {
+void hotPlateDoesNotBlockStart() {
   boot();
-  command("OPEN 100 3675 3750");
   rampPlate(25.0F, 50.0F);
-  command("STOP");
+  CHECK(field(kStatus) == "OK");
+  CHECK(command("HEAT 3700 3750").find("ACK,HEAT") != std::string::npos);
   step();
   CHECK(field(kStatus) == "OK");
-  CHECK(command("HEAT 3700 3750").find("ERR,START_BLOCKED,PLATE_ABOVE_CUTOFF") != std::string::npos);
-  CHECK(command("START 3700 3750").find("ERR,START_BLOCKED,PLATE_ABOVE_CUTOFF") != std::string::npos);
-  CHECK(command("TEST 1").find("ERR,TEST_BLOCKED") != std::string::npos);
-  CHECK(command("OPEN 050 3675 3750").find("ACK,OPEN") != std::string::npos);
-  step();
-  CHECK(field(kStatus) == "OK");
+  CHECK(field(kOn) == "1");
 }
 
 }  // namespace test
@@ -327,8 +330,8 @@ int main() {
       {"fan-only tolerates then stops", fanOnlyToleratesThenStops},
       {"OPEN run lets plate reach 60 C", openRunLetsPlateReach60},
       {"OPEN run keeps 37.5 C air cutoff", openRunKeepsAirCutoff},
-      {"HEAT run keeps 37.5 C plate cutoff", heatRunKeepsPlateCutoff},
-      {"hot plate after OPEN blocks HEAT, no latch", hotPlateAfterOpenBlocksHeatWithoutLatch},
+      {"HEAT run lets plate reach 60 C", heatRunLetsPlateReach60},
+      {"hot plate does not block start", hotPlateDoesNotBlockStart},
   };
   int failed = 0;
   for (const auto &[name, fn] : tests) {

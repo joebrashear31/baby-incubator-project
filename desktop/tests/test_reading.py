@@ -82,15 +82,10 @@ def test_every_new_status_has_a_label():
         assert removed not in BLOCK_LABELS
 
 
-@pytest.mark.parametrize("mode, expected", [
-    ("OPEN_LOOP", 60.0), ("IDLE", 60.0), ("HEAT_TO_TARGET", 37.5), ("PID", 37.5), ("TEST", 37.5),
-])
-def test_plate_cutoff_depends_on_mode(mode, expected):
+@pytest.mark.parametrize("mode", ["OPEN_LOOP", "IDLE", "HEAT_TO_TARGET", "PID", "TEST"])
+def test_plate_cutoff_is_60_in_every_mode(mode):
     reading = Reading.parse(line(f13=mode))
-    assert reading.cutoff_for("plate") == expected
+    assert reading.cutoff_for("plate") == 60.0
     assert reading.cutoff_for("air") == 37.5
     assert reading.cutoff_for("far") == 37.5
 
-
-def test_plate_above_cutoff_has_a_message():
-    assert "PLATE_ABOVE_CUTOFF" in FAULT_MESSAGES

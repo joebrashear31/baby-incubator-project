@@ -41,8 +41,8 @@ PROBE_SURFACES = {
     "light": ("#e4edff", "#eee8fa", "#e1f2eb"),
 }
 FAIL_LIMIT = 5
-# Firmware kOpenPlateCutoffC: the plate probe latches here during OPEN runs and idle.
-OPEN_PLATE_CUTOFF_C = 60.0
+# Firmware kPlateCutoffC: the plate probe sits on the heaters and latches here in every mode.
+PLATE_CUTOFF_C = 60.0
 SENSOR_NAMES = {"CHAMBER": "chamber-air", "FAR": "far-air", "PLATE": "plate", "PROBE": "extra-probe"}
 FAULT_MESSAGES = {
     **{f"{key}_TIMEOUT": f"{FAIL_LIMIT} consecutive {name} readings missed. Heat stopped. "
@@ -58,8 +58,6 @@ FAULT_MESSAGES = {
     "INVALID_OPEN_DUTY": "Use a fixed heater duty between 1% and 100%.",
     "SENSORS_STARTING": "The Arduino is waiting for its first valid sensor readings.",
     "ALREADY_RUNNING": "The Arduino reports that a heat or diagnostic run is already active.",
-    "PLATE_ABOVE_CUTOFF": "The plate is still above the 37.5 °C cutoff after a fixed-power test. "
-                          "Let it cool before Heat or PID.",
     "LINK_TIMEOUT": "The Arduino stopped after it lost the USB heartbeat.",
 }
 # Per-sensor reason codes in the DATA line (firmware SensorState.reason).
@@ -150,9 +148,7 @@ class Reading:
 
     def cutoff_for(self, key):
         """Return the latch temperature the firmware applies to this sensor now."""
-        if key == "plate" and self.control_mode in ("OPEN_LOOP", "IDLE"):
-            return OPEN_PLATE_CUTOFF_C
-        return self.cutoff_c
+        return PLATE_CUTOFF_C if key == "plate" else self.cutoff_c
 
     def sensor_fault(self, key):
         """Return (reason, consecutive failures) for a sensor that missed, else None."""
@@ -582,8 +578,6 @@ class Dashboard:
             elif value >= sample.cutoff_for(key):
                 label = "At or above cutoff"
                 color = "#ffb4ab" if self.theme == "dark" else "#a51c14"
-            elif value >= sample.cutoff_c:
-                label = f"Above {sample.cutoff_c:.1f} °C · pad test limit {OPEN_PLATE_CUTOFF_C:.0f} °C"
                 color = "#ffb4ab" if self.theme == "dark" else "#a51c14"
             else:
                 label = "● Connected"
@@ -1059,8 +1053,7 @@ class Dashboard:
         if sample.fan_target and monotonic() >= self.simulation_fan_kick_until:
             difference = sample.fan_target - fan_duty
             fan_duty += max(-25, min(25, difference))
-        plate_cutoff = OPEN_PLATE_CUTOFF_C if sample.control_mode == "OPEN_LOOP" else self.cutoff / 100
-        if sample.on and (max(air, far) >= self.cutoff / 100 or plate >= plate_cutoff):
+        if sample.on and (max(air, far) >= self.cutoff / 100 or plate >= PLATE_CUTOFF_C):
             self.reading = replace(sample, air=air, far=far, plate=plate, on=False, pwm=0,
                                    status="SHUTDOWN_LATCHED", fan_target=0, fan_duty=0, control_mode="IDLE")
             self.record_event("Simulated thermal shutdown", self.reading)

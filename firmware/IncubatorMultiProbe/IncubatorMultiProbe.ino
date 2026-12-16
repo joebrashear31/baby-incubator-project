@@ -106,10 +106,9 @@ enum SensorClass : uint8_t { kValid, kPending, kFailed, kOvertemp };
 constexpr uint8_t kSensorCount = 1 + kMaxProbes;
 constexpr uint8_t kChamber = 0;
 constexpr uint8_t kPlate = 2;  // DS18B20 #2 on the aluminum heater plate.
-// Fixed-power (OPEN) runs, fan-only runs, and idle let the plate probe reach this
-// before latching, so pad temperature can be measured directly. The air sensors
-// keep cutoffC in every mode, and HEAT, PID and TEST runs keep cutoffC for the plate.
-constexpr float kOpenPlateCutoffC = 60.0F;
+// The plate probe sits on the heaters and must run hotter than the air to heat it,
+// so it latches at this pad limit in every mode. The air sensors keep cutoffC.
+constexpr float kPlateCutoffC = 60.0F;
 constexpr uint8_t kReportedSensors = 3;
 constexpr uint8_t kNoSensor = 0xFF;
 // An active run holds its last PWM until a sensor misses this many samples in a row.
@@ -196,11 +195,6 @@ uint16_t parseDigits(const char *digits, uint8_t count) {
   return value;
 }
 
-bool plateAbove(float limitC) {
-  return probeCount > 1 && isfinite(sensors[kPlate].lastValidC) &&
-      sensors[kPlate].lastValidC >= limitC;
-}
-
 void handleCommand(const char *command, unsigned long nowMs) {
   if (strcmp(command, "ESTOP") == 0) {
     stopOutput();
@@ -269,8 +263,7 @@ void handleCommand(const char *command, unsigned long nowMs) {
       Serial.println(F("ERR,INVALID_TEST_CHANNEL"));
       return;
     }
-    if (runEnabled || fanTarget != 0 || !sensorsReady || emergencyStopped || shutdownLatched ||
-        plateAbove(kShutdownC)) {
+    if (runEnabled || fanTarget != 0 || !sensorsReady || emergencyStopped || shutdownLatched) {
       Serial.println(F("ERR,TEST_BLOCKED"));
       return;
     }
@@ -309,10 +302,7 @@ void handleCommand(const char *command, unsigned long nowMs) {
     Serial.println(F("ERR,INVALID_LIMITS"));
     return;
   }
-  // After an OPEN pad test the plate may still be above the normal cutoff. Block
-  // HEAT and START until it cools instead of letting the first sample latch.
-  const bool plateHot = !openLoop && plateAbove(min(cutoff / 100.0F, kShutdownC));
-  if (runEnabled || !sensorsReady || emergencyStopped || shutdownLatched || plateHot) {
+  if (runEnabled || !sensorsReady || emergencyStopped || shutdownLatched) {
     const __FlashStringHelper *reason = sensorStatus;
     if (emergencyStopped) {
       reason = F("E_STOP_LATCHED");
@@ -320,8 +310,6 @@ void handleCommand(const char *command, unsigned long nowMs) {
       reason = F("SHUTDOWN_LATCHED");
     } else if (runEnabled) {
       reason = F("ALREADY_RUNNING");
-    } else if (plateHot) {
-      reason = F("PLATE_ABOVE_CUTOFF");
     } else if (reason == nullptr) {
       reason = F("SENSORS_STARTING");
     }
@@ -460,12 +448,8 @@ bool isImplausibleJump(const SensorState &sensor, float valueC) {
       fabsf(valueC - sensor.lastValidC) > kMaxJumpC;
 }
 
-bool closedLoopRun() {
-  return runEnabled && (heatToTarget || openLoopPwm == 0 || testChannel != 0);
-}
-
 float sensorCutoffC(uint8_t index) {
-  return index == kPlate && !closedLoopRun() ? kOpenPlateCutoffC : cutoffC;
+  return index == kPlate ? kPlateCutoffC : cutoffC;
 }
 
 SensorClass updateSensor(SensorState &sensor, const RawReading &raw, float limitC) {

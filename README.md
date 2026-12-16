@@ -164,18 +164,12 @@ heaters hold their last PWM while every sensor's miss counter is below 5:
 The TMP117 result register is read every sample. The device ID is re-checked
 only after an I2C bus error.
 
-### Plate limit for fixed-power (OPEN) runs
+### Plate limit
 
-To measure how hot the heater pads get, the plate probe (DS18B20 #2) uses a
-60 °C latch during fixed-power `OPEN` runs, fan-only runs, and idle. In every
-mode, the chamber air (TMP117) and far-side air (DS18B20 #1) still latch at the
-run's cutoff (37.5 °C at most). Heat, PID and heater `TEST` runs keep the normal
-cutoff for the plate too.
-
-After a pad test, `HEAT` and `START` are rejected with
-`ERR,START_BLOCKED,PLATE_ABOVE_CUTOFF`, and `TEST` with `ERR,TEST_BLOCKED`,
-until the plate's last valid reading falls below the cutoff. This avoids a latch
-on the first sample of the next run. Another `OPEN` run is still allowed.
+The plate probe (DS18B20 #2) sits on the heaters, so it has to run hotter than
+the air to warm the chamber. It latches at 60 °C in every mode. The chamber air
+(TMP117) and far-side air (DS18B20 #1) still latch at the run's cutoff
+(37.5 °C at most).
 
 Stay at the bench during a pad test. The 40 °C hardware cutoffs may trip before
 the plate reaches 60 °C.
@@ -189,7 +183,7 @@ the plate reaches 60 °C.
 | `CHAMBER_TIMEOUT`, `FAR_TIMEOUT`, `PLATE_TIMEOUT` | 5 misses in a row. Output stopped. Restart once readings return. |
 | `TMP117_FAULT`, `DS18B20_FAULT` | A sensor is not valid while idle. Starting is blocked. |
 | `TEST_REQUIRES_TWO_DS18B20` | Exactly two DS18B20 probes were not found at boot. |
-| `SHUTDOWN_LATCHED` | A valid reading reached its latch limit (the cutoff, or 60 °C for the plate in `OPEN` runs and idle). Reset the Arduino to clear it. |
+| `SHUTDOWN_LATCHED` | A valid reading reached its latch limit (the cutoff for the air sensors, 60 °C for the plate). Reset the Arduino to clear it. |
 | `E_STOP_LATCHED` | E-Stop is latched. |
 
 ### DATA line
